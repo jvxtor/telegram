@@ -1,0 +1,265 @@
+{
+  "id": "vendasWf07Errors",
+  "name": "07 - Tratamento de erros e alertas",
+  "active": false,
+  "nodes": [
+    {
+      "id": "945766f7-1880-548c-ac71-8aa9581646d6",
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "f9a3be6f-15e2-502e-8eeb-49e8aac2aa24",
+      "name": "When alert raised",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        400
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      }
+    },
+    {
+      "id": "2b680aff-3e1a-501f-b6f7-d3d1c9fdd603",
+      "name": "Normalize error",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Remove segredos antes de gravar/enviar (token do bot, API key, Bearer, senhas).\nconst scrub = (s) => String(s ?? '')\n  .replace(/bot\\d{5,}:[A-Za-z0-9_-]{20,}/g, 'bot***')\n  .replace(/gp_(live|test)_[A-Za-z0-9]+/gi, 'gp_***')\n  .replace(/Bearer\\s+[A-Za-z0-9._~+\\/=-]+/gi, 'Bearer ***')\n  .replace(/(\"?(password|senha|secret|token|apikey|api_key)\"?\\s*[:=]\\s*)\"?[^\"\\s,}]+\"?/gi, '$1***');\nconst SEV = ['INFO', 'WARN', 'ERROR', 'CRITICAL'];\nconst out = [];\nfor (const item of $input.all()) {\n  const j = item.json || {};\n  let rec;\n  if (j.execution || j.trigger) {\n    const ex = j.execution || {};\n    const err = ex.error || (j.trigger && j.trigger.error) || {};\n    rec = {\n      severity: 'ERROR',\n      source: 'n8n_error_trigger',\n      workflow_name: j.workflow?.name ?? null,\n      execution_id: ex.id != null ? String(ex.id) : null,\n      node_name: err.node?.name ?? ex.lastNodeExecuted ?? null,\n      message: err.message || err.description || 'Erro desconhecido',\n      context: { workflow_id: j.workflow?.id ?? null, mode: ex.mode ?? null, url: ex.url ?? null },\n    };\n  } else {\n    rec = {\n      severity: SEV.includes(j.severity) ? j.severity : 'ERROR',\n      source: String(j.source || 'business_alert').slice(0, 100),\n      workflow_name: j.workflow_name ?? null,\n      execution_id: j.execution_id ?? null,\n      node_name: null,\n      message: j.message || 'Alerta sem mensagem',\n      context: j.context && typeof j.context === 'object' ? j.context : {},\n    };\n  }\n  rec.message = scrub(rec.message).slice(0, 2000);\n  rec.context = JSON.parse(scrub(JSON.stringify(rec.context)));\n  out.push({ json: rec });\n}\nreturn out;"
+      }
+    },
+    {
+      "id": "002864bf-f488-5f8f-89cf-f9e0c43091ed",
+      "name": "Insert error log",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO error_logs (severity, source, workflow_name, execution_id, node_name, message, context)\nVALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)\nRETURNING id, severity, source, workflow_name, execution_id, node_name, message,\n          NULLIF(btrim((SELECT value FROM app_settings WHERE key = 'admin_telegram_chat_id')), '') AS admin_chat_id;",
+        "options": {
+          "queryReplacement": "={{ [ ($json.severity) ?? null, ($json.source) ?? null, ($json.workflow_name) ?? null, ($json.execution_id) ?? null, ($json.node_name) ?? null, ($json.message) ?? null, ($json.context) ?? null ] }}",
+          "queryBatching": "independently"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "vendasPgCred0001",
+          "name": "Vendas PostgreSQL"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
+    },
+    {
+      "id": "f4d23d4c-c8ab-5bbe-b2f5-30390f953134",
+      "name": "Notify admin?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        660,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "7b5dddd7-d6ca-5f41-9e58-95fbb9493fe6",
+              "leftValue": "={{ Boolean($json.admin_chat_id) && ['WARN','ERROR','CRITICAL'].includes($json.severity) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "e7cb2918-75b3-561e-8322-4f087f6b3e9b",
+      "name": "Build admin message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        200
+      ],
+      "parameters": {
+        "jsCode": "const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst j = $json;\nconst icon = { WARN: '⚠️', ERROR: '❌', CRITICAL: '🚨' }[j.severity] || 'ℹ️';\nconst lines = [`${icon} <b>${esc(j.severity)}</b> — ${esc(j.source)}`];\nif (j.workflow_name) lines.push(`Workflow: ${esc(j.workflow_name)}`);\nif (j.node_name) lines.push(`Node: ${esc(j.node_name)}`);\nif (j.execution_id) lines.push(`Execução: ${esc(j.execution_id)}`);\nlines.push('', esc(j.message).slice(0, 3000));\nreturn { json: { log_id: j.id, chat_id: j.admin_chat_id, text: lines.join('\\n') } };",
+        "mode": "runOnceForEachItem"
+      }
+    },
+    {
+      "id": "052c5b86-51a0-554e-b93e-c1a51ab8ab03",
+      "name": "Send admin alert",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1100,
+        200
+      ],
+      "parameters": {
+        "chatId": "={{ $json.chat_id }}",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML",
+          "disable_web_page_preview": true
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "vendasTgCred0001",
+          "name": "Vendas Telegram Bot"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1500,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "14d4ab59-6e40-5815-9490-22eeede2fc78",
+      "name": "Mark notified",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1320,
+        200
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE error_logs SET notified_at = now() WHERE id = $1::uuid;",
+        "options": {
+          "queryReplacement": "={{ [ ($('Build admin message').item.json.log_id) ?? null ] }}",
+          "queryBatching": "independently"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "vendasPgCred0001",
+          "name": "Vendas PostgreSQL"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Normalize error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "When alert raised": {
+      "main": [
+        [
+          {
+            "node": "Normalize error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize error": {
+      "main": [
+        [
+          {
+            "node": "Insert error log",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Insert error log": {
+      "main": [
+        [
+          {
+            "node": "Notify admin?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Notify admin?": {
+      "main": [
+        [
+          {
+            "node": "Build admin message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build admin message": {
+      "main": [
+        [
+          {
+            "node": "Send admin alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send admin alert": {
+      "main": [
+        [
+          {
+            "node": "Mark notified",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/Sao_Paulo",
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}

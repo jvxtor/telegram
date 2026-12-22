@@ -1,0 +1,578 @@
+{
+  "id": "vendasWf01BotTg0",
+  "name": "01 - Bot Telegram (vendas)",
+  "active": false,
+  "nodes": [
+    {
+      "id": "59919173-091f-4705-8488-ad6a935dc908",
+      "name": "Telegram Trigger",
+      "type": "n8n-nodes-base.telegramTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "updates": [
+          "message",
+          "callback_query"
+        ],
+        "additionalFields": {}
+      },
+      "webhookId": "ed0848ea-ff30-54af-a0c5-6ebe2a0dcec3",
+      "credentials": {
+        "telegramApi": {
+          "id": "vendasTgCred0001",
+          "name": "Vendas Telegram Bot"
+        }
+      }
+    },
+    {
+      "id": "3b9d14ca-b2b0-57fd-beca-8f9abc6986d5",
+      "name": "Parse update",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Normaliza a atualização do Telegram. Só conversas privadas são atendidas.\nconst u = $input.first().json;\nconst UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;\nlet kind = 'ignore', from = null, chat = null, cbId = null, planId = null, orderId = null;\n\nif (u.callback_query) {\n  const q = u.callback_query;\n  from = q.from; chat = q.message ? q.message.chat : null; cbId = q.id;\n  const data = String(q.data || '');\n  if (data === 'plans') kind = 'plans';\n  else if (data.startsWith('plan:') && UUID.test(data.slice(5))) { kind = 'select_plan'; planId = data.slice(5).toLowerCase(); }\n  else if (data.startsWith('pay:') && UUID.test(data.slice(4))) { kind = 'pay'; orderId = data.slice(4).toLowerCase(); }\n  else kind = 'help';\n} else if (u.message) {\n  from = u.message.from; chat = u.message.chat;\n  const text = String(u.message.text || '').trim();\n  if (/^\\/start(@\\w+)?(\\s|$)/i.test(text)) kind = 'start';\n  else if (/^\\/planos(@\\w+)?$/i.test(text)) kind = 'plans';\n  else kind = 'help';\n}\nif (!from || from.is_bot || !chat || chat.type !== 'private' || String(from.id) !== String(chat.id)) {\n  // Em chat privado chat.id == from.id; qualquer outra coisa é ignorada.\n  kind = cbId && from && !from.is_bot ? 'ack_only' : 'ignore';\n}\nreturn [{ json: {\n  kind,\n  is_callback: Boolean(cbId),\n  callback_query_id: cbId,\n  telegram_id: from ? String(from.id) : null,\n  chat_id: chat ? String(chat.id) : null,\n  username: from && from.username ? String(from.username).slice(0, 64) : null,\n  first_name: from && from.first_name ? String(from.first_name).slice(0, 128) : null,\n  last_name: from && from.last_name ? String(from.last_name).slice(0, 128) : null,\n  language_code: from && from.language_code ? String(from.language_code).slice(0, 16) : null,\n  plan_id: planId,\n  order_id: orderId,\n} }];"
+      }
+    },
+    {
+      "id": "7460d0c2-7cad-58db-9330-23e692ee296c",
+      "name": "Is callback?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "6a37ea98-aabe-5e09-af77-7c6cc82a5ea7",
+              "leftValue": "={{ $json.is_callback }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "6f7c954d-cc60-5aab-ae77-9ee9da448003",
+      "name": "Answer callback",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        660,
+        200
+      ],
+      "parameters": {
+        "resource": "callback",
+        "operation": "answerQuery",
+        "queryId": "={{ $('Parse update').item.json.callback_query_id }}",
+        "additionalFields": {}
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "vendasTgCred0001",
+          "name": "Vendas Telegram Bot"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "8fa9ef06-68e6-5ed2-b58c-8fe53715682e",
+      "name": "Is actionable?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "7b9b5b15-0c9b-5c23-978f-dbec8fe15c14",
+              "leftValue": "={{ ['start','plans','select_plan','pay','help'].includes($('Parse update').item.json.kind) }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "23238294-0db3-5ddf-83d2-32dc48b1e6f6",
+      "name": "Upsert customer",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1100,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO customers (telegram_id, chat_id, username, first_name, last_name, language_code)\nVALUES ($1::bigint, $2::bigint, $3, $4, $5, $6)\nON CONFLICT (telegram_id) DO UPDATE\n   SET chat_id = EXCLUDED.chat_id,\n       username = EXCLUDED.username,\n       first_name = EXCLUDED.first_name,\n       last_name = EXCLUDED.last_name,\n       language_code = EXCLUDED.language_code,\n       last_interaction_at = now(),\n       is_blocked = false,\n       blocked_at = NULL\nRETURNING id AS customer_id, (xmax = 0) AS is_new_customer, first_contact_at;",
+        "options": {
+          "queryReplacement": "={{ [ ($('Parse update').item.json.telegram_id) ?? null, ($('Parse update').item.json.chat_id) ?? null, ($('Parse update').item.json.username) ?? null, ($('Parse update').item.json.first_name) ?? null, ($('Parse update').item.json.last_name) ?? null, ($('Parse update').item.json.language_code) ?? null ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "vendasPgCred0001",
+          "name": "Vendas PostgreSQL"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
+    },
+    {
+      "id": "74bc202d-f265-5046-bf82-a9533643db18",
+      "name": "Route by action",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        1320,
+        300
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 3,
+        "output": "={{ ({ start: 0, plans: 0, select_plan: 1, pay: 1, help: 2 })[$('Parse update').item.json.kind] ?? 2 }}"
+      }
+    },
+    {
+      "id": "d2aadc6e-52a7-542f-a65e-3e2edebb2389",
+      "name": "Load active plans",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1540,
+        100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT id, code, name, description, benefits, price_cents, promo_price_cents\n  FROM plans\n WHERE is_active\n ORDER BY sort_order, created_at;",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "vendasPgCred0001",
+          "name": "Vendas PostgreSQL"
+        }
+      },
+      "alwaysOutputData": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
+    },
+    {
+      "id": "7c3da027-cd19-5994-a0b1-900f91cd7b6c",
+      "name": "Build plan messages",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1760,
+        100
+      ],
+      "parameters": {
+        "jsCode": "const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst brl = (cents) => {\n  const n = Math.round(Number(cents));\n  if (!Number.isFinite(n)) return '';\n  const a = Math.abs(n);\n  const reais = Math.floor(a / 100).toString().replace(/\\B(?=(\\d{3})+(?!\\d))/g, '.');\n  return `${n < 0 ? '-' : ''}R$ ${reais},${String(a % 100).padStart(2, '0')}`;\n};\nlet TZ = 'America/Sao_Paulo';\ntry { TZ = $env.GENERIC_TIMEZONE || TZ; } catch (e) { /* acesso a $env bloqueado: usa o padrão */ }\nconst fmtDate = (iso, tz) => {\n  if (!iso) return '';\n  const d = new Date(iso);\n  if (Number.isNaN(d.getTime())) return '';\n  try {\n    return d.toLocaleString('pt-BR', { timeZone: tz || TZ, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });\n  } catch (e) {\n    return d.toISOString().slice(0, 16).replace('T', ' ') + ' UTC';\n  }\n};\n\nconst p = $('Parse update').first().json;\nconst plans = $input.all().map((i) => i.json).filter((x) => x && x.id && x.name);\nconst out = [];\nconst name = p.first_name ? ` <b>${esc(p.first_name)}</b>` : '';\n\nlet header;\nif (p.kind === 'start') {\n  header = `Olá${name}! 👋\\n\\nSeja bem-vindo(a)! Por aqui você escolhe o seu plano, paga via <b>PIX</b> em poucos segundos ` +\n    `e recebe o acesso ao grupo exclusivo <b>automaticamente</b>, logo após a confirmação do pagamento.`;\n} else {\n  header = '📋 <b>Nossos planos</b>';\n}\nif (plans.length === 0) {\n  header += '\\n\\nNo momento não há planos disponíveis. Volte em breve!';\n} else {\n  header += '\\n\\nConfira as opções abaixo e toque em <b>Quero este plano</b> para continuar 👇';\n}\nout.push({ json: { chat_id: p.chat_id, text: header, is_card: false, callback_data: null } });\n\nfor (const pl of plans) {\n  let benefits = pl.benefits;\n  if (typeof benefits === 'string') { try { benefits = JSON.parse(benefits); } catch (e) { benefits = []; } }\n  if (!Array.isArray(benefits)) benefits = [];\n  const lines = [`⭐ <b>${esc(pl.name)}</b>`];\n  if (pl.description) lines.push('', esc(pl.description));\n  if (benefits.length) {\n    lines.push('');\n    for (const b of benefits.slice(0, 20)) lines.push(`✅ ${esc(typeof b === 'string' ? b : JSON.stringify(b))}`);\n  }\n  lines.push('');\n  if (pl.promo_price_cents && pl.promo_price_cents < pl.price_cents) {\n    lines.push(`💰 De <s>${brl(pl.price_cents)}</s> por <b>${brl(pl.promo_price_cents)}</b>`);\n  } else {\n    lines.push(`💰 <b>${brl(pl.price_cents)}</b>`);\n  }\n  out.push({ json: { chat_id: p.chat_id, text: lines.join('\\n').slice(0, 4000), is_card: true, callback_data: `plan:${pl.id}` } });\n}\nreturn out;"
+      }
+    },
+    {
+      "id": "16f90192-87fb-5ce8-99d3-818baef65ad4",
+      "name": "Is plan card?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1980,
+        100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "e5da3836-935f-51f6-b6de-767575cd76b9",
+              "leftValue": "={{ $json.is_card }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "d96e4feb-44c9-5ab6-ac0a-5df536ada3f7",
+      "name": "Send welcome",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2200,
+        0
+      ],
+      "parameters": {
+        "chatId": "={{ $json.chat_id }}",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML",
+          "disable_web_page_preview": true
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "vendasTgCred0001",
+          "name": "Vendas Telegram Bot"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1500
+    },
+    {
+      "id": "917b97c7-ff46-5232-92c0-78eb57555215",
+      "name": "Send plan card",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2200,
+        200
+      ],
+      "parameters": {
+        "chatId": "={{ $json.chat_id }}",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML",
+          "disable_web_page_preview": true
+        },
+        "replyMarkup": "inlineKeyboard",
+        "inlineKeyboard": {
+          "rows": [
+            {
+              "row": {
+                "buttons": [
+                  {
+                    "text": "✅ Quero este plano",
+                    "additionalFields": {
+                      "callback_data": "={{ $json.callback_data }}"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "vendasTgCred0001",
+          "name": "Vendas Telegram Bot"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1500
+    },
+    {
+      "id": "8144c2a2-bb1e-53d3-8364-248dfab14365",
+      "name": "Build checkout request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        300
+      ],
+      "parameters": {
+        "jsCode": "const p = $('Parse update').item.json;\nreturn { json: {\n  telegram_id: p.telegram_id,\n  chat_id: p.chat_id,\n  plan_id: p.kind === 'select_plan' ? p.plan_id : null,\n  order_id: p.kind === 'pay' ? p.order_id : null,\n} };",
+        "mode": "runOnceForEachItem"
+      }
+    },
+    {
+      "id": "5d2f9fdb-c5e2-5bc8-bc27-f5e68992bb8c",
+      "name": "Run 02 - Criar cobrança PIX",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        1760,
+        300
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "vendasWf02Pix000"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "a99a9281-c873-5219-91ee-7297e02f0e94",
+      "name": "Send help",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1540,
+        500
+      ],
+      "parameters": {
+        "chatId": "={{ $('Parse update').item.json.chat_id }}",
+        "text": "Não entendi sua mensagem 🙂\n\nToque no botão abaixo para ver os planos disponíveis ou envie /start.",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML",
+          "disable_web_page_preview": true
+        },
+        "replyMarkup": "inlineKeyboard",
+        "inlineKeyboard": {
+          "rows": [
+            {
+              "row": {
+                "buttons": [
+                  {
+                    "text": "📋 Ver planos",
+                    "additionalFields": {
+                      "callback_data": "plans"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "vendasTgCred0001",
+          "name": "Vendas Telegram Bot"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1500
+    }
+  ],
+  "connections": {
+    "Telegram Trigger": {
+      "main": [
+        [
+          {
+            "node": "Parse update",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse update": {
+      "main": [
+        [
+          {
+            "node": "Is callback?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is callback?": {
+      "main": [
+        [
+          {
+            "node": "Answer callback",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Is actionable?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Answer callback": {
+      "main": [
+        [
+          {
+            "node": "Is actionable?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is actionable?": {
+      "main": [
+        [
+          {
+            "node": "Upsert customer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert customer": {
+      "main": [
+        [
+          {
+            "node": "Route by action",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route by action": {
+      "main": [
+        [
+          {
+            "node": "Load active plans",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build checkout request",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send help",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load active plans": {
+      "main": [
+        [
+          {
+            "node": "Build plan messages",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build plan messages": {
+      "main": [
+        [
+          {
+            "node": "Is plan card?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is plan card?": {
+      "main": [
+        [
+          {
+            "node": "Send plan card",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send welcome",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build checkout request": {
+      "main": [
+        [
+          {
+            "node": "Run 02 - Criar cobrança PIX",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/Sao_Paulo",
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "vendasWf07Errors"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}

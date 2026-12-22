@@ -1,0 +1,862 @@
+{
+  "id": "vendasWf02Pix000",
+  "name": "02 - Criar cobrança PIX (GladePay)",
+  "active": false,
+  "nodes": [
+    {
+      "id": "a5e5b645-3ea8-5d67-b659-d1339402e026",
+      "name": "When called by bot",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      }
+    },
+    {
+      "id": "0fc334b5-4045-5968-8cda-976e43457590",
+      "name": "Start checkout",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM start_checkout($1::bigint, $2::uuid, $3::uuid);",
+        "options": {
+          "queryReplacement": "={{ [ ($json.telegram_id) ?? null, ($json.plan_id) ?? null, ($json.order_id) ?? null ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "vendasPgCred0001",
+          "name": "Vendas PostgreSQL"
+        }
+      }
+    },
+    {
+      "id": "b68b9241-5c38-53c5-9f19-737ebd1d0c3f",
+      "name": "Route checkout action",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 3,
+        "output": "={{ $json.action === 'CREATE' ? 0 : ($json.action === 'REUSE' ? 1 : 2) }}"
+      }
+    },
+    {
+      "id": "2c524e91-7946-5e4e-a262-1ddd9c090e5e",
+      "name": "Build GladePay request",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        100
+      ],
+      "parameters": {
+        "jsCode": "const c = $json;\nconst body = {\n  amountCents: Number(c.amount_cents),\n  reference: c.reference,\n  expiresInSeconds: Number(c.expires_in_seconds) || 3600,\n  description: String(c.plan_name || 'Plano').slice(0, 120),\n};\nif (typeof c.callback_url === 'string' && /^https:\\/\\/\\S+$/.test(c.callback_url)) body.callbackUrl = c.callback_url;\nif (!Number.isInteger(body.amountCents) || body.amountCents <= 0) throw new Error('amount_cents inválido vindo do banco');\nif (!c.gladepay_base_url || !/^https?:\\/\\/\\S+$/.test(c.gladepay_base_url)) throw new Error('app_settings.gladepay_base_url não configurado');\nreturn { json: {\n  payment_id: c.payment_id,\n  order_id: c.order_id,\n  url: String(c.gladepay_base_url).replace(/\\/+$/, '') + '/deposito',\n  callback_configured: Boolean(body.callbackUrl),\n  body,\n} };",
+        "mode": "runOnceForEachItem"
+      }
+    },
+    {
+      "id": "05890ebf-e395-593c-b64a-e5a07193bca3",
+      "name": "GladePay: create PIX",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        880,
+        100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Build GladePay request').first().json.url }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($('Build GladePay request').first().json.body) }}",
+        "options": {
+          "timeout": 20000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "vendasGpCred0001",
+          "name": "GladePay API Key"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 2000,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "9f25ea50-5e15-576a-982e-bc32241087d8",
+      "name": "Interpret GladePay response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1100,
+        100
+      ],
+      "parameters": {
+        "jsCode": "// Mesmo reference = idempotente na GladePay: repetir a chamada nunca cria outra cobrança.\nconst res = $input.first().json || {};\nconst req = $('Build GladePay request').first().json;\nconst statusCode = Number(res.statusCode || 0);\nconst body = res.body && typeof res.body === 'object' ? res.body : {};\nconst KNOWN = ['CREATED', 'PAID', 'SETTLED', 'EXPIRED', 'REFUNDED', 'PARTIALLY_REFUNDED', 'REJECTED', 'FAILED'];\nconst base = { payment_id: req.payment_id, order_id: req.order_id, http_status: statusCode || null, attempt: $runIndex + 1 };\nconst str = (v) => (typeof v === 'string' && v.length ? v : null);\n\nconst hasIds = Boolean(str(body.txId) && str(body.publicId));\nconst hasCode = Boolean(str(body.qrCodeText));\n// Replay após 202 pode trazer txId/publicId com QR ainda nulo: tenta de novo e, se\n// continuar sem código, salva os IDs (o próximo clique reenvia a mesma reference).\nif ((statusCode === 200 || statusCode === 202) && hasIds && (hasCode || $runIndex >= 2)) {\n  const b64 = str(body.qrCodeBase64);\n  return [{ json: { ...base, outcome: 'OK',\n    tx_id: body.txId, public_id: body.publicId,\n    amount_cents: Number.isInteger(body.amountCents) ? body.amountCents : null,\n    status: KNOWN.includes(body.status) ? body.status : 'CREATED',\n    pix_code: str(body.qrCodeText), qr_code_url: str(body.qrCodeUrl), checkout_url: str(body.checkoutUrl),\n    expires_at: str(body.expiresAt),\n    qr_code_base64: b64 ? b64.replace(/^data:image\\/[a-z]+;base64,/i, '') : null,\n  } }];\n}\nlet error = str(body.error);\nif (!error && res.error) error = typeof res.error === 'string' ? res.error : String(res.error.message || 'erro de rede');\nerror = String(error || `HTTP ${statusCode}`).slice(0, 300);\n// 200/202 sem QR = resultado ambíguo documentado; 0 = falha de rede; 429/5xx = temporário.\nconst transient = statusCode === 0 || statusCode === 200 || statusCode === 202 || statusCode === 429 || statusCode >= 500;\nif (transient && $runIndex < 2) return [{ json: { ...base, outcome: 'RETRY', error_message: error } }];\nreturn [{ json: { ...base, outcome: 'FAILED', error_message: error } }];"
+      }
+    },
+    {
+      "id": "cce0426d-b17b-50e1-a340-4386cd045223",
+      "name": "Route GladePay outcome",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        1320,
+        100
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 3,
+        "output": "={{ $json.outcome === 'OK' ? 0 : ($json.outcome === 'RETRY' ? 1 : 2) }}"
+      }
+    },
+    {
+      "id": "4652082f-6fa7-5c98-81c4-a0bac240902d",
+      "name": "Wait before retry",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        1100,
+        -100
+      ],
+      "parameters": {
+        "amount": 4,
+        "unit": "seconds"
+      },
+      "webhookId": "aadf4eee-2241-58bf-91e7-a8bd9df42868"
+    },
+    {
+      "id": "378c219e-2f25-5dcc-9cf2-f47c66360997",
+      "name": "Save payment",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1540,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM save_created_payment($1::uuid, $2, $3, $4::integer, $5, $6, $7, $8, $9::timestamptz, $10::integer);",
+        "options": {
+          "queryReplacement": "={{ [ ($json.payment_id) ?? null, ($json.tx_id) ?? null, ($json.public_id) ?? null, ($json.amount_cents) ?? null, ($json.status) ?? null, ($json.pix_code) ?? null, ($json.qr_code_url) ?? null, ($json.checkout_url) ?? null, ($json.expires_at) ?? null, ($json.http_status) ?? null ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "vendasPgCred0001",
+          "name": "Vendas PostgreSQL"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
+    },
+    {
+      "id": "6e7cb613-3094-55c0-a191-d1e357791259",
+      "name": "Route saved payment",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        1760,
+        0
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 3,
+        "output": "={{ $json.result === 'SAVED' ? ($json.pix_code ? 0 : 1) : 2 }}"
+      }
+    },
+    {
+      "id": "553118e0-816b-5f72-8d39-1fe5b2baeb68",
+      "name": "Send PIX pending",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1980,
+        0
+      ],
+      "parameters": {
+        "chatId": "={{ $json.chat_id }}",
+        "text": "⏳ Seu PIX está sendo gerado pelo banco. Toque no botão abaixo em alguns segundos para recebê-lo.",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML",
+          "disable_web_page_preview": true
+        },
+        "replyMarkup": "inlineKeyboard",
+        "inlineKeyboard": {
+          "rows": [
+            {
+              "row": {
+                "buttons": [
+                  {
+                    "text": "🔄 Receber meu PIX",
+                    "additionalFields": {
+                      "callback_data": "=pay:{{ $json.order_id }}"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "vendasTgCred0001",
+          "name": "Vendas Telegram Bot"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1500,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "181d6bba-c64b-5067-944a-1b3d49cb46ed",
+      "name": "Build PIX message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1980,
+        200
+      ],
+      "parameters": {
+        "jsCode": "const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst brl = (cents) => {\n  const n = Math.round(Number(cents));\n  if (!Number.isFinite(n)) return '';\n  const a = Math.abs(n);\n  const reais = Math.floor(a / 100).toString().replace(/\\B(?=(\\d{3})+(?!\\d))/g, '.');\n  return `${n < 0 ? '-' : ''}R$ ${reais},${String(a % 100).padStart(2, '0')}`;\n};\nlet TZ = 'America/Sao_Paulo';\ntry { TZ = $env.GENERIC_TIMEZONE || TZ; } catch (e) { /* acesso a $env bloqueado: usa o padrão */ }\nconst fmtDate = (iso, tz) => {\n  if (!iso) return '';\n  const d = new Date(iso);\n  if (Number.isNaN(d.getTime())) return '';\n  try {\n    return d.toLocaleString('pt-BR', { timeZone: tz || TZ, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });\n  } catch (e) {\n    return d.toISOString().slice(0, 16).replace('T', ' ') + ' UTC';\n  }\n};\n\nconst d = $input.first().json;\nlet b64 = null;\ntry {\n  const r = $('Interpret GladePay response').last().json;\n  if (r && r.payment_id === d.payment_id) b64 = r.qr_code_base64 || null;\n} catch (e) { b64 = null; }\n\nconst discount = Number(d.discount_amount_cents || 0);\nconst lines = [\n  '🧾 <b>Pedido gerado!</b>',\n  '',\n  `Plano: <b>${esc(d.plan_name)}</b>`,\n  discount > 0\n    ? `Valor: <s>${brl(d.original_amount_cents)}</s> <b>${brl(d.amount_cents)}</b> (desconto de ${brl(discount)})`\n    : `Valor a pagar: <b>${brl(d.amount_cents)}</b>`,\n  '',\n  '<b>PIX copia e cola</b> (toque no código para copiar):',\n  '',\n  `<code>${esc(d.pix_code)}</code>`,\n  '',\n  '<b>Como pagar:</b>',\n  '1. Abra o app do seu banco e escolha <b>PIX copia e cola</b> (ou leia o QR Code acima).',\n  '2. Cole o código e confirme o pagamento.',\n  '3. Pronto! Assim que o banco confirmar, o link de acesso chega aqui automaticamente.',\n];\nif (d.expires_at) lines.push('', `⏰ Este PIX vale até <b>${esc(fmtDate(d.expires_at))}</b>.`);\nlines.push('', 'Não é necessário enviar comprovante: a confirmação é automática.');\n\nconst item = { json: {\n  chat_id: d.chat_id,\n  order_id: d.order_id,\n  text: lines.join('\\n'),\n  caption: `QR Code PIX • ${esc(d.plan_name)} • <b>${brl(d.amount_cents)}</b>`,\n  qr_code_url: d.qr_code_url || null,\n  photo_mode: 'none',\n} };\nif (b64) {\n  try {\n    item.binary = { qr: await this.helpers.prepareBinaryData(Buffer.from(b64, 'base64'), 'pix-qrcode.png', 'image/png') };\n    item.json.photo_mode = 'binary';\n  } catch (e) { item.json.photo_mode = 'none'; }\n}\nif (item.json.photo_mode === 'none' && /^https:\\/\\/\\S+$/.test(item.json.qr_code_url || '')) item.json.photo_mode = 'url';\nreturn [item];"
+      }
+    },
+    {
+      "id": "db762073-6ca4-595d-bb4f-733b87cd0b87",
+      "name": "Route QR image",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        2200,
+        200
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 3,
+        "output": "={{ ({ binary: 0, url: 1, none: 2 })[$json.photo_mode] ?? 2 }}"
+      }
+    },
+    {
+      "id": "de0924e8-6715-5dcf-bfa8-636519a28d21",
+      "name": "Send QR image",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2420,
+        100
+      ],
+      "parameters": {
+        "operation": "sendPhoto",
+        "chatId": "={{ $json.chat_id }}",
+        "additionalFields": {
+          "caption": "={{ $json.caption }}",
+          "parse_mode": "HTML"
+        },
+        "binaryData": true,
+        "binaryPropertyName": "qr"
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "vendasTgCred0001",
+          "name": "Vendas Telegram Bot"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "6e55abcb-28aa-5d9f-ae2d-4bf55ab37f50",
+      "name": "Send QR image (URL)",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2420,
+        300
+      ],
+      "parameters": {
+        "operation": "sendPhoto",
+        "chatId": "={{ $json.chat_id }}",
+        "additionalFields": {
+          "caption": "={{ $json.caption }}",
+          "parse_mode": "HTML"
+        },
+        "file": "={{ $json.qr_code_url }}"
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "vendasTgCred0001",
+          "name": "Vendas Telegram Bot"
+        }
+      },
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "028b4cb4-0d89-5bbc-84b8-696da77411ea",
+      "name": "Send PIX code",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2640,
+        200
+      ],
+      "parameters": {
+        "chatId": "={{ $('Build PIX message').first().json.chat_id }}",
+        "text": "={{ $('Build PIX message').first().json.text }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML",
+          "disable_web_page_preview": true
+        },
+        "replyMarkup": "inlineKeyboard",
+        "inlineKeyboard": {
+          "rows": [
+            {
+              "row": {
+                "buttons": [
+                  {
+                    "text": "🔄 Gerar novo PIX",
+                    "additionalFields": {
+                      "callback_data": "=pay:{{ $('Build PIX message').first().json.order_id }}"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "vendasTgCred0001",
+          "name": "Vendas Telegram Bot"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1500
+    },
+    {
+      "id": "a145b85b-c873-5c82-a621-efeeec33d73c",
+      "name": "Mark payment failed",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1540,
+        400
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE payments\n   SET status = 'ERROR', http_status = $2::integer, error_message = $3\n WHERE id = $1::uuid AND status = 'CREATING'\nRETURNING id;",
+        "options": {
+          "queryReplacement": "={{ [ ($('Interpret GladePay response').last().json.payment_id) ?? null, ($('Interpret GladePay response').last().json.http_status) ?? null, ($('Interpret GladePay response').last().json.error_message) ?? null ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "vendasPgCred0001",
+          "name": "Vendas PostgreSQL"
+        }
+      },
+      "alwaysOutputData": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
+    },
+    {
+      "id": "1dea6c9e-8490-5cb6-b55d-f88547c948e7",
+      "name": "Send charge error",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1760,
+        400
+      ],
+      "parameters": {
+        "chatId": "={{ $('Start checkout').first().json.chat_id }}",
+        "text": "😕 Não consegui gerar o seu PIX agora. Por favor, tente novamente em alguns instantes tocando no botão abaixo.",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML",
+          "disable_web_page_preview": true
+        },
+        "replyMarkup": "inlineKeyboard",
+        "inlineKeyboard": {
+          "rows": [
+            {
+              "row": {
+                "buttons": [
+                  {
+                    "text": "🔄 Tentar novamente",
+                    "additionalFields": {
+                      "callback_data": "=pay:{{ $('Start checkout').first().json.order_id }}"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "vendasTgCred0001",
+          "name": "Vendas Telegram Bot"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1500,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "45011cd3-8c37-58eb-a530-8fb7bfa42e30",
+      "name": "Build charge alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1980,
+        400
+      ],
+      "parameters": {
+        "jsCode": "const j = $json;\nreturn { json: {\n  severity: 'ERROR',\n  source: 'gladepay_create_charge',\n  workflow_name: $workflow.name,\n  execution_id: String($execution.id),\n  message: `Falha ao criar cobrança PIX (HTTP ${$('Interpret GladePay response').last().json.http_status ?? 'sem resposta'}): ${$('Interpret GladePay response').last().json.error_message}`,\n  context: { order_id: $('Start checkout').first().json.order_id, payment_id: $('Start checkout').first().json.payment_id },\n} };",
+        "mode": "runOnceForEachItem"
+      }
+    },
+    {
+      "id": "82f19516-deca-5a92-a236-d1c3638cff7b",
+      "name": "Build save alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1980,
+        -200
+      ],
+      "parameters": {
+        "jsCode": "const j = $json;\nreturn { json: {\n  severity: 'CRITICAL',\n  source: 'gladepay_create_charge',\n  workflow_name: $workflow.name,\n  execution_id: String($execution.id),\n  message: `Resposta da GladePay não pôde ser gravada: ${j.result}`,\n  context: { order_id: $('Start checkout').first().json.order_id, payment_id: $('Start checkout').first().json.payment_id },\n} };",
+        "mode": "runOnceForEachItem"
+      }
+    },
+    {
+      "id": "e55a20fe-8900-5c33-bae2-e876898c458a",
+      "name": "Run 07 - Alerta",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        2420,
+        -50
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "vendasWf07Errors"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": false
+        }
+      }
+    },
+    {
+      "id": "024967d9-975c-5487-82c1-44bc045062fd",
+      "name": "Send save error",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        2200,
+        -250
+      ],
+      "parameters": {
+        "chatId": "={{ $('Start checkout').first().json.chat_id }}",
+        "text": "😕 Houve um problema ao registrar o seu PIX. Nossa equipe já foi avisada; tente novamente em alguns minutos.",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML",
+          "disable_web_page_preview": true
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "vendasTgCred0001",
+          "name": "Vendas Telegram Bot"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1500,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "2a94fc17-45dd-5749-ab74-e1aa5d7d4d6a",
+      "name": "Build status message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        500
+      ],
+      "parameters": {
+        "jsCode": "const c = $json;\nconst MSG = {\n  BUSY: '⏳ Sua cobrança está sendo gerada. Aguarde alguns segundos.',\n  ALREADY_PAID: '✅ Este pedido já está pago! O link de acesso é enviado automaticamente aqui no chat.',\n  PLAN_UNAVAILABLE: 'Este plano não está disponível no momento. Envie /start para ver os planos atuais.',\n  ORDER_NOT_FOUND: 'Não encontrei esse pedido. Envie /start para recomeçar.',\n  CUSTOMER_NOT_FOUND: 'Envie /start para começar.',\n  INVALID_STATE: 'Este pedido não pode mais ser pago. Envie /start para fazer um novo pedido.',\n};\nreturn { json: {\n  chat_id: c.chat_id || $('When called by bot').first().json.chat_id,\n  text: MSG[c.action] || 'Não foi possível continuar. Envie /start para recomeçar.',\n} };",
+        "mode": "runOnceForEachItem"
+      }
+    },
+    {
+      "id": "54366273-39e4-53ce-bb3b-095e81dd27e3",
+      "name": "Send status message",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        880,
+        500
+      ],
+      "parameters": {
+        "chatId": "={{ $json.chat_id }}",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML",
+          "disable_web_page_preview": true
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "vendasTgCred0001",
+          "name": "Vendas Telegram Bot"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1500
+    }
+  ],
+  "connections": {
+    "When called by bot": {
+      "main": [
+        [
+          {
+            "node": "Start checkout",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Start checkout": {
+      "main": [
+        [
+          {
+            "node": "Route checkout action",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route checkout action": {
+      "main": [
+        [
+          {
+            "node": "Build GladePay request",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build PIX message",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build status message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build GladePay request": {
+      "main": [
+        [
+          {
+            "node": "GladePay: create PIX",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GladePay: create PIX": {
+      "main": [
+        [
+          {
+            "node": "Interpret GladePay response",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Interpret GladePay response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Interpret GladePay response": {
+      "main": [
+        [
+          {
+            "node": "Route GladePay outcome",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route GladePay outcome": {
+      "main": [
+        [
+          {
+            "node": "Save payment",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Wait before retry",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mark payment failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait before retry": {
+      "main": [
+        [
+          {
+            "node": "GladePay: create PIX",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save payment": {
+      "main": [
+        [
+          {
+            "node": "Route saved payment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route saved payment": {
+      "main": [
+        [
+          {
+            "node": "Build PIX message",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send PIX pending",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build save alert",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Send save error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build PIX message": {
+      "main": [
+        [
+          {
+            "node": "Route QR image",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route QR image": {
+      "main": [
+        [
+          {
+            "node": "Send QR image",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send QR image (URL)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send PIX code",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send QR image": {
+      "main": [
+        [
+          {
+            "node": "Send PIX code",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send QR image (URL)": {
+      "main": [
+        [
+          {
+            "node": "Send PIX code",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark payment failed": {
+      "main": [
+        [
+          {
+            "node": "Send charge error",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send charge error": {
+      "main": [
+        [
+          {
+            "node": "Build charge alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build save alert": {
+      "main": [
+        [
+          {
+            "node": "Run 07 - Alerta",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build charge alert": {
+      "main": [
+        [
+          {
+            "node": "Run 07 - Alerta",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build status message": {
+      "main": [
+        [
+          {
+            "node": "Send status message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/Sao_Paulo",
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "vendasWf07Errors"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}

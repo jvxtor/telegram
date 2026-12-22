@@ -1,0 +1,502 @@
+{
+  "id": "vendasWf06Concil",
+  "name": "06 - Conciliação de pagamentos",
+  "active": false,
+  "nodes": [
+    {
+      "id": "e77a46c7-7a77-58b7-b1c7-55c466c77977",
+      "name": "Every 5 minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 5
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ee076b77-3c90-5c54-8dfc-6d8a9a90b2e6",
+      "name": "Find payments to reconcile",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        220,
+        200
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE payments p\n   SET last_checked_at = now(), check_count = p.check_count + 1\n WHERE p.id IN (\n   SELECT id FROM payments\n    WHERE status IN ('CREATED', 'PAID')\n      AND (transaction_id IS NOT NULL OR public_id IS NOT NULL)\n      AND created_at < now() - interval '2 minutes'\n      AND created_at > now() - interval '3 days'\n      AND (last_checked_at IS NULL OR last_checked_at < now() - interval '4 minutes')\n      AND (status = 'PAID' OR expires_at IS NULL OR expires_at > now() - interval '1 day')\n    ORDER BY last_checked_at NULLS FIRST, created_at\n    LIMIT 100\n    FOR UPDATE SKIP LOCKED)\nRETURNING p.id, p.transaction_id, p.public_id, p.status,\n          rtrim((SELECT value FROM app_settings WHERE key = 'gladepay_base_url'), '/') AS gladepay_base_url;",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "vendasPgCred0001",
+          "name": "Vendas PostgreSQL"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
+    },
+    {
+      "id": "61176d23-19ff-5ea4-9c6a-6c4c687a949b",
+      "name": "GladePay: deposit status",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        200
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $json.gladepay_base_url }}/deposito/status",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "txId",
+              "value": "={{ $json.transaction_id || $json.public_id }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 15000,
+          "batching": {
+            "batch": {
+              "batchSize": 10,
+              "batchInterval": 1000
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "vendasGpCred0001",
+          "name": "GladePay API Key"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 2000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "27385596-50ef-5044-9804-7816d0b49011",
+      "name": "Interpret status",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        200
+      ],
+      "parameters": {
+        "jsCode": "const KNOWN = ['CREATED', 'PAID', 'SETTLED', 'EXPIRED', 'REFUNDED', 'PARTIALLY_REFUNDED', 'REJECTED', 'FAILED'];\nconst p = $('Find payments to reconcile').item.json;\nconst body = $json.body && typeof $json.body === 'object' ? $json.body : {};\nconst status = typeof body.status === 'string' ? body.status.toUpperCase() : null;\nconst ok = Number($json.statusCode) === 200 && KNOWN.includes(status);\nreturn { json: {\n  ok,\n  changed: ok && status !== p.status,\n  payment_id: p.id,\n  public_id: p.public_id,\n  transaction_id: p.transaction_id,\n  status,\n  http_status: Number($json.statusCode) || null,\n} };",
+        "mode": "runOnceForEachItem"
+      }
+    },
+    {
+      "id": "f30082ad-3d4e-58e1-bc13-ac4866ec769a",
+      "name": "Status changed?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        200
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "f6395a49-0e53-57e8-9ec9-994a8b3ccc58",
+              "leftValue": "={{ $json.changed }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "7dc1bc46-66c0-51d0-a561-95944d80aab3",
+      "name": "Summarize API failures",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        400
+      ],
+      "parameters": {
+        "jsCode": "// Um alerta por execução quando a consulta de status falha (ex.: API key inválida = 401).\nconst failed = $input.all().map((i) => i.json).filter((j) => !j.ok);\nif (failed.length === 0) return [];\nconst byStatus = {};\nfor (const f of failed) byStatus[f.http_status ?? 'sem resposta'] = (byStatus[f.http_status ?? 'sem resposta'] || 0) + 1;\nconst auth = failed.some((f) => f.http_status === 401 || f.http_status === 403);\nreturn [{ json: {\n  severity: auth ? 'CRITICAL' : 'WARN',\n  source: 'reconciliation',\n  workflow_name: $workflow.name,\n  execution_id: String($execution.id),\n  message: `Consulta de status GladePay falhou para ${failed.length} cobrança(s): ` +\n    Object.entries(byStatus).map(([k, v]) => `HTTP ${k} x${v}`).join(', ') +\n    (auth ? '. Verifique a credencial \"GladePay API Key\".' : ''),\n  context: { payment_ids: failed.slice(0, 20).map((f) => f.payment_id) },\n} }];"
+      }
+    },
+    {
+      "id": "b90b873a-8bca-57cb-9e51-32bce5c98cfc",
+      "name": "Apply payment status",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1100,
+        100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM apply_payment_status($1, $2, $3, NULL, NULL);",
+        "options": {
+          "queryReplacement": "={{ [ ($json.public_id) ?? null, ($json.transaction_id) ?? null, ($json.status) ?? null ] }}",
+          "queryBatching": "independently"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "vendasPgCred0001",
+          "name": "Vendas PostgreSQL"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
+    },
+    {
+      "id": "e030cce2-b4e8-5096-b8ec-4c6256f2f431",
+      "name": "Route payment result",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        1320,
+        100
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 3,
+        "output": "={{ $json.result === 'APPROVED' ? 0 : (['DUPLICATE_PAYMENT','ORDER_NOT_PAYABLE','REFUNDED','PARTIALLY_REFUNDED','UNKNOWN_PAYMENT','REFERENCE_MISMATCH','AMOUNT_MISMATCH','INVALID_STATUS'].includes($json.result) ? 1 : 2) }}"
+      }
+    },
+    {
+      "id": "8442db3b-81c4-5564-bf68-ce9175ae774b",
+      "name": "Pick order id",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        0
+      ],
+      "parameters": {
+        "jsCode": "return { json: { order_id: $json.order_id } };",
+        "mode": "runOnceForEachItem"
+      }
+    },
+    {
+      "id": "c83c00ba-8714-5274-9d93-93847ecc0500",
+      "name": "Run 04 - Liberação de acesso",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        1760,
+        0
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "vendasWf04Acesso"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "c3dd7e38-1084-5049-a467-ec22f554ee33",
+      "name": "Build payment alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1540,
+        200
+      ],
+      "parameters": {
+        "jsCode": "const j = $json;\nreturn { json: {\n  severity: (['UNKNOWN_PAYMENT','PARTIALLY_REFUNDED'].includes(j.result) ? 'WARN' : 'CRITICAL'),\n  source: 'reconciliation',\n  workflow_name: $workflow.name,\n  execution_id: String($execution.id),\n  message: `Conciliação: pagamento ${j.payment_id} -> ${j.new_status}: ${j.result}`,\n  context: { order_id: j.order_id, payment_id: j.payment_id },\n} };",
+        "mode": "runOnceForEachItem"
+      }
+    },
+    {
+      "id": "8432690b-e9ae-50e4-82ed-f4ea87d683f2",
+      "name": "Run 07 - Alerta",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        1760,
+        200
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "vendasWf07Errors"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": false
+        }
+      }
+    },
+    {
+      "id": "a72b344e-8b30-5175-9f03-2069ab12fb95",
+      "name": "Find undelivered accesses",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        220,
+        500
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT id AS order_id\n  FROM orders\n WHERE status = 'PAID'\n   AND access_status IN ('PENDING', 'FAILED', 'SENDING')\n   AND access_attempts < 10\n   AND paid_at > now() - interval '7 days'\n   AND updated_at < now() - interval '4 minutes'\n   AND (access_status <> 'SENDING' OR access_claimed_at < now() - interval '10 minutes')\n ORDER BY paid_at\n LIMIT 50;",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "vendasPgCred0001",
+          "name": "Vendas PostgreSQL"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
+    },
+    {
+      "id": "c1139f20-09d5-5f85-8315-39c7bee261ce",
+      "name": "Run 04 - Retry delivery",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        440,
+        500
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "vendasWf04Acesso"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Every 5 minutes": {
+      "main": [
+        [
+          {
+            "node": "Find payments to reconcile",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Find undelivered accesses",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find payments to reconcile": {
+      "main": [
+        [
+          {
+            "node": "GladePay: deposit status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "GladePay: deposit status": {
+      "main": [
+        [
+          {
+            "node": "Interpret status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Interpret status": {
+      "main": [
+        [
+          {
+            "node": "Status changed?",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Summarize API failures",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Status changed?": {
+      "main": [
+        [
+          {
+            "node": "Apply payment status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apply payment status": {
+      "main": [
+        [
+          {
+            "node": "Route payment result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route payment result": {
+      "main": [
+        [
+          {
+            "node": "Pick order id",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build payment alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pick order id": {
+      "main": [
+        [
+          {
+            "node": "Run 04 - Liberação de acesso",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build payment alert": {
+      "main": [
+        [
+          {
+            "node": "Run 07 - Alerta",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Summarize API failures": {
+      "main": [
+        [
+          {
+            "node": "Run 07 - Alerta",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find undelivered accesses": {
+      "main": [
+        [
+          {
+            "node": "Run 04 - Retry delivery",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/Sao_Paulo",
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "vendasWf07Errors"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}

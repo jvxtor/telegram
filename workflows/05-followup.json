@@ -1,0 +1,452 @@
+{
+  "id": "vendasWf05Follow",
+  "name": "05 - Follow-up de vendas abandonadas",
+  "active": false,
+  "nodes": [
+    {
+      "id": "2f27b7ae-e342-56c3-960f-286a6fec40de",
+      "name": "Every 5 minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 5
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "12b99236-1afe-51ba-98a1-234022471c81",
+      "name": "Find follow-up candidates",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM followup_candidates();",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "vendasPgCred0001",
+          "name": "Vendas PostgreSQL"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
+    },
+    {
+      "id": "8d8d640d-8a7e-5cc0-addd-39c5bb40789f",
+      "name": "Claim follow-up attempt",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO followup_messages (customer_id, order_id, attempt_number, message_type, status)\nVALUES ($1::uuid, $2::uuid, $3::integer, CASE WHEN $2::uuid IS NULL THEN 'LEAD' ELSE 'ORDER' END, 'SENDING')\nON CONFLICT DO NOTHING\nRETURNING id AS followup_id, customer_id, order_id, attempt_number, $4::boolean AS wants_discount;",
+        "options": {
+          "queryReplacement": "={{ [ ($json.customer_id) ?? null, ($json.order_id) ?? null, ($json.attempt_number) ?? null, ($json.wants_discount) ?? null ] }}",
+          "queryBatching": "independently"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "vendasPgCred0001",
+          "name": "Vendas PostgreSQL"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
+    },
+    {
+      "id": "9cf25103-8658-5841-b84b-ac6e56ac7fbe",
+      "name": "Wants discount?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        660,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "57c5405d-31c2-5101-9516-c67f4f5d1c9f",
+              "leftValue": "={{ $json.wants_discount }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "28f82fa0-bf42-56da-a262-5aafb30da41c",
+      "name": "Reserve discount",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        880,
+        200
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT r.result AS discount_result, $2::uuid AS followup_id, $3::uuid AS customer_id,\n       $1::uuid AS order_id, $4::integer AS attempt_number\n  FROM reserve_followup_discount($1::uuid) r;",
+        "options": {
+          "queryReplacement": "={{ [ ($json.order_id) ?? null, ($json.followup_id) ?? null, ($json.customer_id) ?? null, ($json.attempt_number) ?? null ] }}",
+          "queryBatching": "independently"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "vendasPgCred0001",
+          "name": "Vendas PostgreSQL"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
+    },
+    {
+      "id": "a5e0b953-9758-58c3-9a0e-cd4ad89c64fd",
+      "name": "Load follow-up context",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1100,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT x.followup_id, x.customer_id, x.order_id, x.attempt_number, fc.*\n  FROM (SELECT $1::uuid AS followup_id, $2::uuid AS customer_id, $3::uuid AS order_id, $4::integer AS attempt_number) x\n  LEFT JOIN LATERAL followup_context(x.customer_id, x.order_id, x.attempt_number) fc ON true;",
+        "options": {
+          "queryReplacement": "={{ [ ($json.followup_id) ?? null, ($json.customer_id) ?? null, ($json.order_id) ?? null, ($json.attempt_number) ?? null ] }}",
+          "queryBatching": "independently"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "vendasPgCred0001",
+          "name": "Vendas PostgreSQL"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
+    },
+    {
+      "id": "b4cdc635-2ef5-5b89-85b6-2dbb50dcc53a",
+      "name": "Render follow-up message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        300
+      ],
+      "parameters": {
+        "jsCode": "const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst brl = (cents) => {\n  const n = Math.round(Number(cents));\n  if (!Number.isFinite(n)) return '';\n  const a = Math.abs(n);\n  const reais = Math.floor(a / 100).toString().replace(/\\B(?=(\\d{3})+(?!\\d))/g, '.');\n  return `${n < 0 ? '-' : ''}R$ ${reais},${String(a % 100).padStart(2, '0')}`;\n};\nlet TZ = 'America/Sao_Paulo';\ntry { TZ = $env.GENERIC_TIMEZONE || TZ; } catch (e) { /* acesso a $env bloqueado: usa o padrão */ }\nconst fmtDate = (iso, tz) => {\n  if (!iso) return '';\n  const d = new Date(iso);\n  if (Number.isNaN(d.getTime())) return '';\n  try {\n    return d.toLocaleString('pt-BR', { timeZone: tz || TZ, day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' });\n  } catch (e) {\n    return d.toISOString().slice(0, 16).replace('T', ' ') + ' UTC';\n  }\n};\n\nconst d = $json;\nconst ids = { followup_id: d.followup_id, customer_id: d.customer_id, order_id: d.order_id };\nif (!d.body || !d.chat_id || !d.message_type) {\n  return { json: { ...ids, ready: false, error: 'NO_ACTIVE_TEMPLATE_OR_CUSTOMER' } };\n}\nconst vars = {\n  first_name: esc(d.first_name || ''),\n  plan_name: esc(d.plan_name || ''),\n  original_price: brl(d.original_amount_cents),\n  final_price: brl(d.final_amount_cents),\n  discount_valid_until: esc(fmtDate(d.discount_expires_at, d.timezone)),\n};\nlet text = esc(d.body).replace(/\\{(\\w+)\\}/g, (m, k) => (k in vars ? vars[k] : m));\ntext = text.replace(/,\\s*!/g, '!').replace(/Oi,\\s+!/g, 'Oi!');\nreturn { json: {\n  ...ids,\n  ready: true,\n  chat_id: d.chat_id,\n  message_type: d.message_type,\n  discount_id: d.discount_id || null,\n  text: text.slice(0, 4000),\n  button_text: String(d.button_text).slice(0, 60),\n  callback_data: d.order_id ? `pay:${d.order_id}` : 'plans',\n} };",
+        "mode": "runOnceForEachItem"
+      }
+    },
+    {
+      "id": "3faa7a3b-84c2-5816-b109-cda2bce01ca8",
+      "name": "Message ready?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1540,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "8a7f5896-b377-5d9b-9b7b-ea756c4ca674",
+              "leftValue": "={{ $json.ready }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "b64ea326-9f66-511b-8db0-13257bb150f7",
+      "name": "Send follow-up",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1760,
+        200
+      ],
+      "parameters": {
+        "chatId": "={{ $json.chat_id }}",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML",
+          "disable_web_page_preview": true
+        },
+        "replyMarkup": "inlineKeyboard",
+        "inlineKeyboard": {
+          "rows": [
+            {
+              "row": {
+                "buttons": [
+                  {
+                    "text": "={{ $json.button_text }}",
+                    "additionalFields": {
+                      "callback_data": "={{ $json.callback_data }}"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "vendasTgCred0001",
+          "name": "Vendas Telegram Bot"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1500,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "8982aa78-f552-503b-b0b3-a190b8abc857",
+      "name": "Mark follow-up sent",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1980,
+        100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH f AS (\n  UPDATE followup_messages\n     SET status = 'SENT', sent_at = now(), message = $2, message_type = $3, discount_id = $4::uuid\n   WHERE id = $1::uuid\n  RETURNING customer_id\n)\nUPDATE customers c SET last_contacted_at = now() FROM f WHERE c.id = f.customer_id\nRETURNING c.id;",
+        "options": {
+          "queryReplacement": "={{ [ ($('Render follow-up message').item.json.followup_id) ?? null, ($('Render follow-up message').item.json.text) ?? null, ($('Render follow-up message').item.json.message_type) ?? null, ($('Render follow-up message').item.json.discount_id) ?? null ] }}",
+          "queryBatching": "independently"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "vendasPgCred0001",
+          "name": "Vendas PostgreSQL"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
+    },
+    {
+      "id": "6d7c8b32-969e-518f-95f1-53733562898d",
+      "name": "Mark follow-up failed",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1980,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH f AS (\n  UPDATE followup_messages SET status = 'FAILED', error_message = left($2, 500)\n   WHERE id = $1::uuid\n  RETURNING customer_id\n)\nUPDATE customers c SET is_blocked = true, blocked_at = now()\n  FROM f\n WHERE c.id = f.customer_id AND $3::boolean\nRETURNING c.id;",
+        "options": {
+          "queryReplacement": "={{ [ ($('Render follow-up message').item.json.followup_id) ?? null, (String($json.error?.message ?? $json.error ?? 'erro desconhecido')) ?? null, (/blocked|deactivated|chat not found/i.test(String($json.error?.message ?? $json.error ?? ''))) ?? null ] }}",
+          "queryBatching": "independently"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "vendasPgCred0001",
+          "name": "Vendas PostgreSQL"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
+    }
+  ],
+  "connections": {
+    "Every 5 minutes": {
+      "main": [
+        [
+          {
+            "node": "Find follow-up candidates",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Find follow-up candidates": {
+      "main": [
+        [
+          {
+            "node": "Claim follow-up attempt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim follow-up attempt": {
+      "main": [
+        [
+          {
+            "node": "Wants discount?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wants discount?": {
+      "main": [
+        [
+          {
+            "node": "Reserve discount",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Load follow-up context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reserve discount": {
+      "main": [
+        [
+          {
+            "node": "Load follow-up context",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load follow-up context": {
+      "main": [
+        [
+          {
+            "node": "Render follow-up message",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Render follow-up message": {
+      "main": [
+        [
+          {
+            "node": "Message ready?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Message ready?": {
+      "main": [
+        [
+          {
+            "node": "Send follow-up",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mark follow-up failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send follow-up": {
+      "main": [
+        [
+          {
+            "node": "Mark follow-up sent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mark follow-up failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/Sao_Paulo",
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "vendasWf07Errors"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}

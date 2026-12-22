@@ -1,0 +1,426 @@
+{
+  "id": "vendasWf04Acesso",
+  "name": "04 - Liberação de acesso",
+  "active": false,
+  "nodes": [
+    {
+      "id": "c8629d56-e1a7-598d-a831-9d38caa0564d",
+      "name": "When payment approved",
+      "type": "n8n-nodes-base.executeWorkflowTrigger",
+      "typeVersion": 1.1,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "inputSource": "passthrough"
+      }
+    },
+    {
+      "id": "fc31a321-a027-50d3-af08-bfe8a39ffb78",
+      "name": "Claim access delivery",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM claim_access_delivery($1::uuid);",
+        "options": {
+          "queryReplacement": "={{ [ ($json.order_id) ?? null ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "vendasPgCred0001",
+          "name": "Vendas PostgreSQL"
+        }
+      }
+    },
+    {
+      "id": "5ae22b04-81ae-547c-8400-cf3d00d02124",
+      "name": "Route claim result",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 3,
+        "output": "={{ $json.result === 'CLAIMED' ? 0 : ($json.result === 'MISSING_LINK' ? 1 : 2) }}"
+      }
+    },
+    {
+      "id": "449678c2-425a-582a-8ef8-10bc22913e06",
+      "name": "Build access message",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        200
+      ],
+      "parameters": {
+        "jsCode": "const esc = (s) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');\nconst d = $json;\nconst link = String(d.group_invite_link || '');\nif (!/^https:\\/\\/t\\.me\\/\\S+$/.test(link)) throw new Error('group_invite_link inválido para o pedido ' + d.order_id);\nreturn { json: {\n  order_id: d.order_id,\n  chat_id: d.chat_id,\n  link,\n  text: [\n    '✅ <b>Pagamento confirmado com sucesso!</b>',\n    '',\n    `Seu acesso ao plano <b>${esc(d.plan_name)}</b> já está liberado.`,\n    '',\n    'Clique no link abaixo para entrar no grupo exclusivo:',\n    '',\n    esc(link),\n    '',\n    'Obrigado pela compra!',\n  ].join('\\n'),\n} };",
+        "mode": "runOnceForEachItem"
+      }
+    },
+    {
+      "id": "7b6ca05c-3962-5c21-a85f-98bfac7837f1",
+      "name": "Send access link",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        880,
+        200
+      ],
+      "parameters": {
+        "chatId": "={{ $json.chat_id }}",
+        "text": "={{ $json.text }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML",
+          "disable_web_page_preview": true
+        },
+        "replyMarkup": "inlineKeyboard",
+        "inlineKeyboard": {
+          "rows": [
+            {
+              "row": {
+                "buttons": [
+                  {
+                    "text": "🚪 Entrar no grupo",
+                    "additionalFields": {
+                      "url": "={{ $json.link }}"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "vendasTgCred0001",
+          "name": "Vendas Telegram Bot"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1500,
+      "onError": "continueErrorOutput"
+    },
+    {
+      "id": "d09f27ee-9f4a-502e-96ad-19ebaae697cd",
+      "name": "Mark access sent",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1100,
+        100
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE orders SET access_status = 'SENT', access_sent_at = now(), access_last_error = NULL\n WHERE id = $1::uuid AND access_status = 'SENDING'\nRETURNING id;",
+        "options": {
+          "queryReplacement": "={{ [ ($('Build access message').item.json.order_id) ?? null ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "vendasPgCred0001",
+          "name": "Vendas PostgreSQL"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
+    },
+    {
+      "id": "11ed1e78-d85c-5af2-8c77-d298c0e2003d",
+      "name": "Mark access failed",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1100,
+        300
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "WITH o AS (\n  UPDATE orders SET access_status = 'FAILED', access_last_error = left($2, 500)\n   WHERE id = $1::uuid AND access_status = 'SENDING'\n  RETURNING id, customer_id\n)\nUPDATE customers c SET is_blocked = true, blocked_at = now()\n  FROM o\n WHERE c.id = o.customer_id AND $3::boolean\nRETURNING c.id;",
+        "options": {
+          "queryReplacement": "={{ [ ($('Build access message').item.json.order_id) ?? null, (String($json.error?.message ?? $json.error ?? 'erro desconhecido')) ?? null, (/blocked|deactivated|chat not found/i.test(String($json.error?.message ?? $json.error ?? ''))) ?? null ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "vendasPgCred0001",
+          "name": "Vendas PostgreSQL"
+        }
+      },
+      "alwaysOutputData": true,
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
+    },
+    {
+      "id": "7b28282b-9bd4-505a-8d71-54c2e4f64a1b",
+      "name": "Build delivery alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1320,
+        300
+      ],
+      "parameters": {
+        "jsCode": "const j = $json;\nreturn { json: {\n  severity: 'CRITICAL',\n  source: 'access_delivery',\n  workflow_name: $workflow.name,\n  execution_id: String($execution.id),\n  message: `Falha ao entregar o link do pedido ${$('Build access message').first().json.order_id}. A conciliação tentará novamente.`,\n  context: { order_id: $('Build access message').first().json.order_id },\n} };",
+        "mode": "runOnceForEachItem"
+      }
+    },
+    {
+      "id": "bf9820c1-0455-503f-b33c-da54f3809153",
+      "name": "Build missing link alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        660,
+        400
+      ],
+      "parameters": {
+        "jsCode": "const j = $json;\nreturn { json: {\n  severity: 'CRITICAL',\n  source: 'access_delivery',\n  workflow_name: $workflow.name,\n  execution_id: String($execution.id),\n  message: `Pedido ${j.order_id} PAGO, mas o plano \"${j.plan_name}\" não tem group_invite_link. Cadastre o link em plans; a conciliação reenviará.`,\n  context: { order_id: j.order_id, attempt: j.access_attempts },\n} };",
+        "mode": "runOnceForEachItem"
+      }
+    },
+    {
+      "id": "be152a16-b555-565f-9c58-71d997074fa4",
+      "name": "Run 07 - Alerta",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        1540,
+        400
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "vendasWf07Errors"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": false
+        }
+      }
+    },
+    {
+      "id": "85b1670f-998c-54be-9c95-f365f9f7f8ce",
+      "name": "First attempt?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        880,
+        500
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "1f24a526-11c4-5a02-af22-1639724887bf",
+              "leftValue": "={{ Number($('Claim access delivery').first().json.access_attempts) }}",
+              "rightValue": 1,
+              "operator": {
+                "type": "number",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "e3c86817-7b54-58e9-89d3-87a37408607d",
+      "name": "Notify access pending",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "position": [
+        1100,
+        500
+      ],
+      "parameters": {
+        "chatId": "={{ $('Claim access delivery').first().json.chat_id }}",
+        "text": "=✅ <b>Pagamento confirmado!</b>\n\nEstamos finalizando a liberação do seu acesso ao plano <b>{{ $('Claim access delivery').first().json.plan_name.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;') }}</b>. Você receberá o link aqui neste chat em breve.",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML",
+          "disable_web_page_preview": true
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "vendasTgCred0001",
+          "name": "Vendas Telegram Bot"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1500,
+      "onError": "continueRegularOutput"
+    }
+  ],
+  "connections": {
+    "When payment approved": {
+      "main": [
+        [
+          {
+            "node": "Claim access delivery",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claim access delivery": {
+      "main": [
+        [
+          {
+            "node": "Route claim result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route claim result": {
+      "main": [
+        [
+          {
+            "node": "Build access message",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build missing link alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build access message": {
+      "main": [
+        [
+          {
+            "node": "Send access link",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send access link": {
+      "main": [
+        [
+          {
+            "node": "Mark access sent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mark access failed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark access failed": {
+      "main": [
+        [
+          {
+            "node": "Build delivery alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build delivery alert": {
+      "main": [
+        [
+          {
+            "node": "Run 07 - Alerta",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build missing link alert": {
+      "main": [
+        [
+          {
+            "node": "Run 07 - Alerta",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "First attempt?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "First attempt?": {
+      "main": [
+        [
+          {
+            "node": "Notify access pending",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/Sao_Paulo",
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "vendasWf07Errors"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}

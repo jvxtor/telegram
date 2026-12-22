@@ -1,0 +1,514 @@
+{
+  "id": "vendasWf03Webhk0",
+  "name": "03 - Webhook GladePay",
+  "active": false,
+  "nodes": [
+    {
+      "id": "ef06a654-f50f-56e1-85b3-8b7088035a18",
+      "name": "GladePay webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "gladepay",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "webhookId": "bcaec330-f4d0-55fc-87bb-0a4b2828cc22"
+    },
+    {
+      "id": "7cef25d5-b41b-582a-9338-9d27408509c3",
+      "name": "Verify signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        220,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Assinatura GladePay: X-GladePay-Signature = \"t=<unix>,v1=<hex>\"\n// v1 = HMAC-SHA256(secret, `${t}.${corpo bruto}`), comparação em tempo constante,\n// janela anti-replay de 300 s. Requer NODE_FUNCTION_ALLOW_BUILTIN=crypto.\nconst fail = (reason) => [{ json: { valid: false, reason } }];\nlet crypto;\ntry { crypto = require('crypto'); } catch (e) { return fail('CRYPTO_NOT_ALLOWED (defina NODE_FUNCTION_ALLOW_BUILTIN=crypto)'); }\nlet secret = '';\ntry { secret = String($env.GLADEPAY_WEBHOOK_SECRET || ''); } catch (e) { return fail('ENV_ACCESS_BLOCKED (defina N8N_BLOCK_ENV_ACCESS_IN_NODE=false)'); }\nif (secret.length < 8) return fail('WEBHOOK_SECRET_NOT_CONFIGURED');\nconst item = $input.first();\nconst headers = item.json.headers || {};\n\nlet raw;\ntry {\n  raw = (await this.helpers.getBinaryDataBuffer(0, 'data')).toString('utf8');\n} catch (e) {\n  return fail('RAW_BODY_UNAVAILABLE');\n}\nif (!raw || raw.length > 16384) return fail('INVALID_BODY_SIZE');\n\nconst parts = {};\nfor (const seg of String(headers['x-gladepay-signature'] || '').split(',')) {\n  const i = seg.indexOf('=');\n  if (i > 0) parts[seg.slice(0, i).trim()] = seg.slice(i + 1).trim();\n}\nif (!/^\\d{9,11}$/.test(parts.t || '') || !/^[0-9a-fA-F]{64}$/.test(parts.v1 || '')) return fail('MALFORMED_SIGNATURE');\n\nconst expected = Buffer.from(crypto.createHmac('sha256', secret).update(`${parts.t}.${raw}`).digest('hex'), 'hex');\nconst given = Buffer.from(parts.v1.toLowerCase(), 'hex');\nif (expected.length !== given.length || !crypto.timingSafeEqual(expected, given)) return fail('BAD_SIGNATURE');\n\nconst age = Math.abs(Math.floor(Date.now() / 1000) - Number(parts.t));\nif (age >= 300) return fail('STALE_TIMESTAMP');\n\nlet body;\ntry { body = JSON.parse(raw); } catch (e) { return fail('INVALID_JSON'); }\nif (!body || typeof body !== 'object' || typeof body.id !== 'string' || typeof body.status !== 'string') return fail('MISSING_FIELDS');\n\nconst amount = Number(body.amount);           // webhook envia REAIS (decimal), não centavos\nconst amountCents = Number.isFinite(amount) ? Math.round(amount * 100) : null;\nconst eventHeader = String(headers['x-gladepay-event'] || '');\nconst eventId = /^[^:\\s]{1,100}:[A-Z_]{2,32}$/.test(eventHeader) ? eventHeader : `${body.id}:${body.status}`;\n\nreturn [{ json: {\n  valid: true,\n  event_id: eventId,\n  tx_id: eventHeader.includes(':') ? eventHeader.split(':')[0] : null,\n  public_id: body.id,\n  status: String(body.status).toUpperCase(),\n  type: String(body.type || ''),\n  reference: typeof body.reference === 'string' ? body.reference : null,\n  amount_cents: amountCents,\n  payload: body,\n} }];"
+      }
+    },
+    {
+      "id": "a8a51c3e-b7a6-5ffb-93b3-94f8de95176d",
+      "name": "Signature valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        440,
+        300
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "eae67a8f-6268-50bd-9c09-b5ca943f334f",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "4f2e3ade-58f1-5fe6-9759-fcbe8c9e6a61",
+      "name": "Store webhook event",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        660,
+        200
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO webhook_events (provider, event_id, transaction_id, event_status, payload)\nVALUES ('GLADEPAY', $1, $2, $3, $4::jsonb)\nON CONFLICT (provider, event_id) DO UPDATE\n   SET payload = EXCLUDED.payload\n WHERE webhook_events.processed_at IS NULL   -- reprocessa evento gravado mas não concluído\nRETURNING id;",
+        "options": {
+          "queryReplacement": "={{ [ ($json.event_id) ?? null, ($json.public_id) ?? null, ($json.status) ?? null, ($json.payload) ?? null ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "vendasPgCred0001",
+          "name": "Vendas PostgreSQL"
+        }
+      },
+      "alwaysOutputData": true,
+      "onError": "continueErrorOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
+    },
+    {
+      "id": "c7f16ed4-57e9-5d0e-b75b-2a3819e9c6c2",
+      "name": "Respond 200",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        880,
+        100
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"received\": true}",
+        "options": {
+          "responseCode": 200
+        }
+      }
+    },
+    {
+      "id": "8ea116ca-e478-58ed-abda-87861bb720b1",
+      "name": "Respond 500",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        880,
+        300
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"received\": false}",
+        "options": {
+          "responseCode": 500
+        }
+      }
+    },
+    {
+      "id": "12c5cd5a-040f-5d49-9a26-8680118f931b",
+      "name": "Respond 401",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        660,
+        500
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"error\": \"invalid signature\"}",
+        "options": {
+          "responseCode": 401
+        }
+      }
+    },
+    {
+      "id": "6f07621b-2efc-50e7-9936-5c51a527450e",
+      "name": "Log rejected webhook",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        880,
+        500
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO error_logs (severity, source, workflow_name, execution_id, message, context)\nVALUES ('WARN', 'gladepay_webhook', $1, $2, 'Webhook rejeitado: ' || $3, '{}'::jsonb);",
+        "options": {
+          "queryReplacement": "={{ [ ($workflow.name) ?? null, (String($execution.id)) ?? null, ($('Verify signature').item.json.reason) ?? null ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "vendasPgCred0001",
+          "name": "Vendas PostgreSQL"
+        }
+      },
+      "onError": "continueRegularOutput",
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
+    },
+    {
+      "id": "52224a71-caee-53ec-8b7f-bf6ff4962f77",
+      "name": "New deposit event?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        100
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "116eaf10-8cea-5a38-83c4-997ea00b8fa6",
+              "leftValue": "={{ Boolean($json.id) && $('Verify signature').first().json.type === 'DEPOSIT' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "looseTypeValidation": true,
+        "options": {}
+      }
+    },
+    {
+      "id": "6a07c99b-50fe-5672-8e0d-0fc6161fb507",
+      "name": "Apply payment status",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1320,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "-- identifica só pelo publicId do corpo assinado; o cabeçalho X-GladePay-Event serve apenas para deduplicar\nSELECT * FROM apply_payment_status($1, $2, $3, $4::integer, $5);",
+        "options": {
+          "queryReplacement": "={{ [ ($('Verify signature').first().json.public_id) ?? null, (null) ?? null, ($('Verify signature').first().json.status) ?? null, ($('Verify signature').first().json.amount_cents) ?? null, ($('Verify signature').first().json.reference) ?? null ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "vendasPgCred0001",
+          "name": "Vendas PostgreSQL"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
+    },
+    {
+      "id": "3cabfe47-043e-5bad-a6c0-25feb1b0ff8c",
+      "name": "Mark event processed",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1540,
+        0
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE webhook_events SET processed_at = now(), process_result = $2 WHERE id = $1::uuid\nRETURNING $2::text AS result, $3::uuid AS order_id;",
+        "options": {
+          "queryReplacement": "={{ [ ($('Store webhook event').first().json.id) ?? null, ($json.result) ?? null, ($json.order_id) ?? null ] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "vendasPgCred0001",
+          "name": "Vendas PostgreSQL"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
+    },
+    {
+      "id": "bb6fb5cd-0162-5cda-9a3b-996eef40ffaa",
+      "name": "Route payment result",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        1760,
+        0
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 3,
+        "output": "={{ $json.result === 'APPROVED' ? 0 : (['DUPLICATE_PAYMENT','ORDER_NOT_PAYABLE','REFUNDED','PARTIALLY_REFUNDED','UNKNOWN_PAYMENT','REFERENCE_MISMATCH','AMOUNT_MISMATCH','INVALID_STATUS'].includes($json.result) ? 1 : 2) }}"
+      }
+    },
+    {
+      "id": "b5af449b-ad5d-5c0b-8d4c-f5c03e295098",
+      "name": "Run 04 - Liberação de acesso",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        1980,
+        -100
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "vendasWf04Acesso"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": true
+        }
+      }
+    },
+    {
+      "id": "5d4de0c1-26c3-5927-a407-bc62a903fbb9",
+      "name": "Build payment alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1980,
+        100
+      ],
+      "parameters": {
+        "jsCode": "const j = $json;\nreturn { json: {\n  severity: (['UNKNOWN_PAYMENT','PARTIALLY_REFUNDED'].includes(j.result) ? 'WARN' : 'CRITICAL'),\n  source: 'gladepay_webhook',\n  workflow_name: $workflow.name,\n  execution_id: String($execution.id),\n  message: `Webhook ${$('Verify signature').first().json.public_id} status ${$('Verify signature').first().json.status}: ${j.result}`,\n  context: { order_id: j.order_id, public_id: $('Verify signature').first().json.public_id, reference: $('Verify signature').first().json.reference, amount_cents: $('Verify signature').first().json.amount_cents },\n} };",
+        "mode": "runOnceForEachItem"
+      }
+    },
+    {
+      "id": "eaa4a4c0-e76f-56f9-a98b-8850bc341869",
+      "name": "Run 07 - Alerta",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        2200,
+        100
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "vendasWf07Errors"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {},
+          "matchingColumns": [],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": false
+        }
+      }
+    }
+  ],
+  "connections": {
+    "GladePay webhook": {
+      "main": [
+        [
+          {
+            "node": "Verify signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify signature": {
+      "main": [
+        [
+          {
+            "node": "Signature valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Signature valid?": {
+      "main": [
+        [
+          {
+            "node": "Store webhook event",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 401",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Store webhook event": {
+      "main": [
+        [
+          {
+            "node": "Respond 200",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 500",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond 401": {
+      "main": [
+        [
+          {
+            "node": "Log rejected webhook",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond 200": {
+      "main": [
+        [
+          {
+            "node": "New deposit event?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "New deposit event?": {
+      "main": [
+        [
+          {
+            "node": "Apply payment status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Apply payment status": {
+      "main": [
+        [
+          {
+            "node": "Mark event processed",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mark event processed": {
+      "main": [
+        [
+          {
+            "node": "Route payment result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route payment result": {
+      "main": [
+        [
+          {
+            "node": "Run 04 - Liberação de acesso",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build payment alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build payment alert": {
+      "main": [
+        [
+          {
+            "node": "Run 07 - Alerta",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "America/Sao_Paulo",
+    "saveManualExecutions": true,
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": "vendasWf07Errors"
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}
